@@ -5,7 +5,24 @@ const decode = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const publicKey = "MCowBQYDK2VwAyEAMVWwovISuS3Brwxb3dOGD98I97pj+cuv7+ouMq8r3ZQ=";
 const reply = (result: string, status = 200) =>
   Response.json({ result }, { status, headers: { "Cache-Control": "no-store" } });
-const label = "requested-voucher";
+function friendEmail(code: string, expiry: string) {
+  const subject = "A friend sent you a £40 Furniture100 gift card";
+  const terms = "No minimum spend. One use only. Applies to products only. Cannot be combined with other discounts.";
+  const footer = "Furniture100 is a trading name of Swift28 Ltd, Branston, Lincoln, LN4 1FR, UK. For help or to opt out, contact hello@furniture100.co.uk.";
+  const text = [subject, code, "Enter at checkout on furniture100.co.uk before " + expiry, terms, footer].join("\n\n");
+  const html = `<!doctype html><html lang="en-GB"><body style="margin:0;background:#f2efeb">
+  <div style="margin:auto;max-width:580px;background:#fffbf5;text-align:center;color:#45151e;font:15px Arial,sans-serif;border-top:5px solid #45151e">
+  <div style="padding:23px;font:bold 26px Arial;letter-spacing:-1px;color:#251618">Furniture<span style="color:#766d68">100</span></div>
+  <div style="padding:0 6% 24px">
+  <img src="https://furniture100.co.uk/gift-email/friend.png" width="510" style="display:block;width:100%;height:auto;border-radius:12px" alt="A gift from a friend · £40 Furniture100 gift card">
+  <div style="margin:24px 0 16px;padding:18px 0;border-top:1px solid #dfd3c6;border-bottom:1px solid #dfd3c6">
+  <span style="font-size:12px;letter-spacing:2px">YOUR £40 GIFT CODE</span>
+  <div style="font:bold 16px Arial;overflow-wrap:anywhere;word-break:break-all;margin:12px 0">${code}</div>
+  <div style="font:14px/1.6 Arial">Enter at checkout on furniture100.co.uk<br>Use before ${expiry}</div></div>
+  <div style="font:13px/1.6 Arial;color:#61534e">${terms}</div></div>
+  <div style="background:#f2efeb;padding:20px;font:12px/1.6 Arial;color:#61534e">${footer}</div></div></body></html>`;
+  return {subject, text, html};
+}
 Deno.serve(async (req) => {
   if (req.method !== "POST") return reply("method", 405);
   try {
@@ -21,12 +38,13 @@ Deno.serve(async (req) => {
     if (!Number.isSafeInteger(at) || Math.abs(Date.now() - at) > 90000) return reply("expired", 403);
     const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
     if (!Deno.env.get("LOVABLE_API_KEY")) return reply("configuration", 503);
-    if (kind === "check") {
+    if (kind === "check" || kind === "friend-check") {
       const check = await db.from("email_send_log").select("id").limit(1);
       return check.error ? reply("storage", 503) : reply("ready");
     }
     if (
-      kind !== "uk-voucher" ||
+      (kind !== "uk-voucher" && kind !== "friend-gift") ||
+      (kind === "friend-gift" && (!/^THANKYOU-GIFT-[A-F0-9]{24}$/.test(code) || to.length > 254)) ||
       typeof to !== "string" ||
       !/^\S+@[^@\s]+\.[^@\s]+$/.test(to) ||
       /[,;<>\r\n]/.test(to) ||
@@ -37,6 +55,8 @@ Deno.serve(async (req) => {
       expires > Date.now() + 2592000000
     )
       return reply("invalid", 400);
+    const friend = kind === "friend-gift";
+    const label = friend ? "requested-friend-gift" : "requested-voucher";
     const suppressed = await db.from("suppressed_emails").select("id").eq("email", to).maybeSingle();
     if (suppressed.error) return reply("unavailable", 503);
     if (suppressed.data) return reply("suppressed", 409);
@@ -99,7 +119,17 @@ Deno.serve(async (req) => {
     <p>${instructions}</p><a href="${url}" style="display:inline-block;padding:14px 25px;color:#fffaf2;background:#45151e;border-radius:30px;text-decoration:none">${action}</a>
     <p style="font-size:14px">Verify with your checkout email and order number.</p><p style="font-size:13px">${terms}</p></div>
     <div style="padding:22px;background:#f2efeb;font-size:12px;line-height:1.6;color:#61534e">You requested this email. Your marketing preferences are unchanged.<br>${footer}</div></div></body></html>`;
-    const id = digest + "-" + Math.floor(at / 600000);
+    const id = digest + "-" + (friend ? "friend" : Math.floor(at / 600000));
+    // The primary key reserves this gift once, even across simultaneous requests.
+    // Fail closed on uncertain queue outcomes. Buyer can always copy the same code.
+    if (friend) {
+      const reservation = await db.from("email_send_log").insert({
+        id: digest.slice(0,32), message_id: id, template_name: label, recipient_email: to, status: "pending",
+        metadata: {request: "buyer_confirmed_friend_requested_v1"}
+      });
+      if (reservation.error) return reservation.error.code === "23505" ? reply("recent") : reply("unavailable",503);
+    }
+    const content = friend ? friendEmail(code, expiry) : {subject,html,text};
     const { error } = await db.rpc("enqueue_email", {
       queue_name: "transactional_emails",
       payload: {
@@ -107,9 +137,7 @@ Deno.serve(async (req) => {
         to,
         from: "Furniture100 <noreply@notify.furniture100.co.uk>",
         sender_domain: "notify.furniture100.co.uk",
-        subject,
-        html,
-        text,
+        ...content,
         purpose: "transactional",
         label,
         idempotency_key: id,
@@ -118,7 +146,7 @@ Deno.serve(async (req) => {
       },
     });
     if (error) return reply("unavailable", 503);
-    await db
+    if (!friend) await db
       .from("email_send_log")
       .insert({ message_id: id, template_name: label, recipient_email: to, status: "pending" });
     return reply("queued");
