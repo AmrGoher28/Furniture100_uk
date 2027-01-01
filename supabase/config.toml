@@ -15,3 +15,6 @@ project_id = "fskxyiwpzvhhnezofyuc"
     verify_jwt = false
   [functions.create-discount]
     verify_jwt = true
+
+  [functions.send-uk-voucher]
+    verify_jwt = true
