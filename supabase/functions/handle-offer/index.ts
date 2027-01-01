@@ -66,7 +66,7 @@ async function shopifyAdminRequest(
   // Collect all candidate tokens
   const envObj = Deno.env.toObject();
   const candidates: { name: string; value: string }[] = [];
-  
+
   for (const [key, value] of Object.entries(envObj)) {
     if (key.startsWith("SHOPIFY_ONLINE_ACCESS_TOKEN") && value) {
       candidates.unshift({ name: key, value }); // prefer online tokens
@@ -107,13 +107,20 @@ async function shopifyAdminRequest(
 
       if (response.status === 401 || response.status === 403) {
         const details = stringifyDetails(data);
-        console.warn(`[OFFER] Token ${redactedTokenName(candidate.name)} rejected (${response.status}): ${details || "no response body"}`);
+        console.warn(
+          `[OFFER] Token ${redactedTokenName(candidate.name)} rejected (${response.status}): ${details || "no response body"}`,
+        );
         continue;
       }
 
       const details = stringifyDetails(data);
       console.error(`[OFFER] Shopify ${endpoint} failed: ${response.status} ${details}`);
-      return { success: false, error: "Shopify could not process this offer request.", details, status: response.status };
+      return {
+        success: false,
+        error: "Shopify could not process this offer request.",
+        details,
+        status: response.status,
+      };
     } catch (err) {
       console.error(`[OFFER] Error with ${candidate.name}:`, err);
       continue;
@@ -122,8 +129,10 @@ async function shopifyAdminRequest(
 
   return {
     success: false,
-    error: "Shopify Admin access is missing draft order permissions. The connected token can read products, but it cannot create draft orders.",
-    details: "Reconnect alone will not fix this unless the Shopify connection grants draft order/admin order scopes. Update the Shopify Admin token/connection permissions, then redeploy this function.",
+    error:
+      "Shopify Admin access is missing draft order permissions. The connected token can read products, but it cannot create draft orders.",
+    details:
+      "Reconnect alone will not fix this unless the Shopify connection grants draft order/admin order scopes. Update the Shopify Admin token/connection permissions, then redeploy this function.",
     status: 401,
   };
 }
@@ -176,52 +185,122 @@ Deno.serve(async (req) => {
       return jsonResponse({ success: true });
     }
 
-    if (action === "accept" || action === "decline" || action === "counter") {
+    if (
+      action === "accept" ||
+      action === "decline" ||
+      action === "counter" ||
+      action === "reserve_counter" ||
+      action === "record_counter"
+    ) {
       const auth = await requireAdmin(req);
       if (!auth.ok) {
         return jsonResponse({ error: auth.error }, auth.status);
       }
       const { offerId, counterAmount } = body;
 
-      const { data: offer, error: fetchErr } = await supabase
-        .from("offers")
-        .select("*")
-        .eq("id", offerId)
-        .single();
+      const { data: offer, error: fetchErr } = await supabase.from("offers").select("*").eq("id", offerId).single();
 
       if (fetchErr || !offer) {
         return jsonResponse({ error: "Offer not found" }, 404);
       }
 
+      if (
+        !["pending", "countered"].includes(offer.status) ||
+        offer.shopify_draft_order_id ||
+        offer.shopify_invoice_url
+      ) {
+        return jsonResponse(
+          { error: "This offer is closed or has a checkout link. Manage its draft in Shopify." },
+          409,
+        );
+      }
+      if (action === "decline" && offer.status === "countered" && Date.now() - Date.parse(offer.updated_at) < 90000) {
+        return jsonResponse({ error: "A counter is being prepared." }, 409);
+      }
       if (action === "decline") {
         await supabase.from("offers").update({ status: "declined" }).eq("id", offerId);
 
-        await sendOfferEmail(supabase, "offer-declined", offer.buyer_email, {
-          productTitle: offer.product_title,
-          originalPrice: Number(offer.original_price).toFixed(2),
-          offerAmount: Number(offer.offer_amount).toFixed(2),
-          shopUrl: `${siteUrl}/shop`,
-        }, `offer-declined-${offerId}`);
+        await sendOfferEmail(
+          supabase,
+          "offer-declined",
+          offer.buyer_email,
+          {
+            productTitle: offer.product_title,
+            originalPrice: Number(offer.original_price).toFixed(2),
+            offerAmount: Number(offer.offer_amount).toFixed(2),
+            shopUrl: `${siteUrl}/shop`,
+          },
+          `offer-declined-${offerId}`,
+        );
 
         return jsonResponse({ success: true });
       }
 
       if (action === "counter") {
-        if (!counterAmount || counterAmount <= 0) {
-          return jsonResponse({ error: "Invalid counter amount" }, 400);
+        // Prevent cached older admin screens from sending the obsolete standalone email.
+        return jsonResponse({ error: "Refresh Furniture100 admin to send the Shopify checkout link." }, 409);
+      }
+
+      if (action === "reserve_counter" || action === "record_counter") {
+        if (
+          typeof counterAmount !== "number" ||
+          !Number.isFinite(counterAmount) ||
+          counterAmount <= 0 ||
+          counterAmount > Number(offer.original_price) ||
+          counterAmount !== Number(counterAmount.toFixed(2))
+        ) {
+          return jsonResponse({ error: "Check the counter price." }, 400);
         }
-
-        await supabase.from("offers").update({ status: "countered", counter_amount: counterAmount }).eq("id", offerId);
-
-        await sendOfferEmail(supabase, "offer-counter", offer.buyer_email, {
-          productTitle: offer.product_title,
-          originalPrice: Number(offer.original_price).toFixed(2),
-          offerAmount: Number(offer.offer_amount).toFixed(2),
-          counterAmount: Number(counterAmount).toFixed(2),
-          productUrl: `${siteUrl}/product/${offer.product_handle}`,
-        }, `offer-counter-${offerId}`);
-
-        return jsonResponse({ success: true });
+        const revision = action === "reserve_counter" ? body.expected : body.revision;
+        if (!revision || revision !== offer.updated_at) {
+          return jsonResponse({ error: "Offer changed. Refresh and try again." }, 409);
+        }
+        // Compare the revision inside the write too. This permits only one
+        // administrator to claim this offer and attach exactly one invoice.
+        const update = (patch: Record<string, unknown>) =>
+          supabase
+            .from("offers")
+            .update(patch)
+            .eq("id", offerId)
+            .eq("status", offer.status)
+            .eq("updated_at", revision)
+            .is("shopify_draft_order_id", null)
+            .is("shopify_invoice_url", null)
+            .select("id,updated_at")
+            .maybeSingle();
+        if (action === "reserve_counter") {
+          if (offer.status === "countered" && Date.now() - Date.parse(revision) < 90000) {
+            return jsonResponse({ error: "A counter is already in progress." }, 409);
+          }
+          const { data, error } = await update({
+            status: "countered",
+            counter_amount: counterAmount,
+            updated_at: new Date().toISOString(),
+          });
+          if (error || !data?.updated_at) return jsonResponse({ error: "Offer could not be reserved." }, 409);
+          return jsonResponse({ success: true, revision: data.updated_at });
+        }
+        const { draftId, invoiceUrl } = body;
+        if (
+          offer.status !== "countered" ||
+          Number(offer.counter_amount) !== counterAmount ||
+          Date.now() - Date.parse(revision) > 90000 ||
+          typeof draftId !== "string" ||
+          !/^gid:\/\/shopify\/DraftOrder\/\d+$/.test(draftId) ||
+          typeof invoiceUrl !== "string" ||
+          !/^https:\/\/(?:checkout\.furniture100\.co\.uk|(?:www\.)?furniture100\.co\.uk|swifliving-showroom-build-xw1vp\.myshopify\.com|(?:invoice\.)?shopify\.com)\//i.test(
+            invoiceUrl,
+          )
+        ) {
+          return jsonResponse({ error: "Cannot attach this draft." }, 400);
+        }
+        const { data, error } = await update({
+          shopify_draft_order_id: draftId,
+          shopify_invoice_url: invoiceUrl,
+          updated_at: new Date().toISOString(),
+        });
+        if (error || !data?.id) return jsonResponse({ error: "Could not save the invoice." }, 409);
+        return jsonResponse({ success: true, recorded: true });
       }
 
       if (action === "accept") {
@@ -242,10 +321,13 @@ Deno.serve(async (req) => {
             rawVariantId,
             numericVariantIdStr,
           });
-          return jsonResponse({
-            error: "This offer has no valid Shopify variant ID, so a draft order can't be created.",
-            details: `variant_id=${rawVariantId ?? "null"}`,
-          }, 400);
+          return jsonResponse(
+            {
+              error: "This offer has no valid Shopify variant ID, so a draft order can't be created.",
+              details: `variant_id=${rawVariantId ?? "null"}`,
+            },
+            400,
+          );
         }
 
         console.log("[OFFER] Creating draft order", {
@@ -282,21 +364,32 @@ Deno.serve(async (req) => {
 
           if (!draftOrderResult.success) {
             console.error("[OFFER] Draft order request failed:", draftOrderResult.details);
-            return jsonResponse({
-              error: draftOrderResult.error,
-              details: draftOrderResult.details,
-            }, draftOrderResult.status || 502);
+            return jsonResponse(
+              {
+                error: draftOrderResult.error,
+                details: draftOrderResult.details,
+              },
+              draftOrderResult.status || 502,
+            );
           }
 
-          const draftOrderPayload = (draftOrderResult as { success: true; data: unknown }).data as Record<string, any> | string | null;
-          const draftOrder = typeof draftOrderPayload === "object" && draftOrderPayload ? draftOrderPayload.draft_order : null;
+          const draftOrderPayload = (draftOrderResult as { success: true; data: unknown }).data as
+            Record<string, any> | string | null;
+          const draftOrder =
+            typeof draftOrderPayload === "object" && draftOrderPayload ? draftOrderPayload.draft_order : null;
 
           if (!draftOrder) {
-            console.error("[OFFER] Missing draft order in Shopify response:", (draftOrderResult as { success: true; text: string }).text);
-            return jsonResponse({
-              error: "Shopify did not return a draft order.",
-              details: stringifyDetails(draftOrderPayload),
-            }, 502);
+            console.error(
+              "[OFFER] Missing draft order in Shopify response:",
+              (draftOrderResult as { success: true; text: string }).text,
+            );
+            return jsonResponse(
+              {
+                error: "Shopify did not return a draft order.",
+                details: stringifyDetails(draftOrderPayload),
+              },
+              502,
+            );
           }
 
           const invoiceResult = await shopifyAdminRequest(`draft_orders/${draftOrder.id}/send_invoice.json`, {
@@ -310,23 +403,32 @@ Deno.serve(async (req) => {
             },
           });
 
-          await supabase.from("offers").update({
-            status: "accepted",
-            shopify_draft_order_id: draftOrder.id?.toString() || null,
-            shopify_invoice_url: draftOrder.invoice_url || null,
-          }).eq("id", offerId);
+          await supabase
+            .from("offers")
+            .update({
+              status: "accepted",
+              shopify_draft_order_id: draftOrder.id?.toString() || null,
+              shopify_invoice_url: draftOrder.invoice_url || null,
+            })
+            .eq("id", offerId);
 
           if (!invoiceResult.success) {
             console.error("[OFFER] Invoice send failed:", invoiceResult.details);
-            return jsonResponse({
-              error: "The draft order was created, but Shopify could not send the invoice email.",
-              invoiceUrl: draftOrder.invoice_url || null,
-              details: invoiceResult.details,
-            }, invoiceResult.status ?? 502);
+            return jsonResponse(
+              {
+                error: "The draft order was created, but Shopify could not send the invoice email.",
+                invoiceUrl: draftOrder.invoice_url || null,
+                details: invoiceResult.details,
+              },
+              invoiceResult.status ?? 502,
+            );
           }
 
           console.log(`[OFFER] Accepted offer ${offerId}, Draft Order created: ${draftOrder.id}`);
-          console.log(`[OFFER] Invoice send result:`, stringifyDetails((invoiceResult as { success: true; data: unknown }).data));
+          console.log(
+            `[OFFER] Invoice send result:`,
+            stringifyDetails((invoiceResult as { success: true; data: unknown }).data),
+          );
 
           return jsonResponse({
             success: true,
@@ -336,9 +438,10 @@ Deno.serve(async (req) => {
         } catch (shopifyErr) {
           console.error("[OFFER] Shopify API error:", shopifyErr);
           return jsonResponse({
-            error: shopifyErr instanceof Error
-              ? shopifyErr.message
-              : "Unexpected Shopify error while creating the draft order.",
+            error:
+              shopifyErr instanceof Error
+                ? shopifyErr.message
+                : "Unexpected Shopify error while creating the draft order.",
           });
         }
       }
@@ -347,8 +450,11 @@ Deno.serve(async (req) => {
     return jsonResponse({ error: "Invalid action" }, 400);
   } catch (err) {
     console.error("[OFFER] Error:", err);
-    return jsonResponse({
-      error: err instanceof Error ? err.message : "Unknown error",
-    }, 500);
+    return jsonResponse(
+      {
+        error: err instanceof Error ? err.message : "Unknown error",
+      },
+      500,
+    );
   }
 });
