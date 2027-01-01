@@ -5,10 +5,12 @@ const decode = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const publicKey = "MCowBQYDK2VwAyEAMVWwovISuS3Brwxb3dOGD98I97pj+cuv7+ouMq8r3ZQ=";
 const reply = (result: string, status = 200) =>
   Response.json({ result }, { status, headers: { "Cache-Control": "no-store" } });
+// Keep friend delivery limited to the card, redemption details and service footer.
 function friendEmail(code: string, expiry: string) {
   const subject = "A friend sent you a £40 Furniture100 gift card";
   const terms = "No minimum spend. One use only. Applies to products only. Cannot be combined with other discounts.";
-  const footer = "Furniture100 is a trading name of Swift28 Ltd, Branston, Lincoln, LN4 1FR, UK. For help or to opt out, contact hello@furniture100.co.uk.";
+  const footer =
+    "Furniture100 is a trading name of Swift28 Ltd, Branston, Lincoln, LN4 1FR, UK. For help or to opt out, contact hello@furniture100.co.uk.";
   const text = [subject, code, "Enter at checkout on furniture100.co.uk before " + expiry, terms, footer].join("\n\n");
   const html = `<!doctype html><html lang="en-GB"><body style="margin:0;background:#f2efeb">
   <div style="margin:auto;max-width:580px;background:#fffbf5;text-align:center;color:#45151e;font:15px Arial,sans-serif;border-top:5px solid #45151e">
@@ -21,7 +23,7 @@ function friendEmail(code: string, expiry: string) {
   <div style="font:14px/1.6 Arial">Enter at checkout on furniture100.co.uk<br>Use before ${expiry}</div></div>
   <div style="font:13px/1.6 Arial;color:#61534e">${terms}</div></div>
   <div style="background:#f2efeb;padding:20px;font:12px/1.6 Arial;color:#61534e">${footer}</div></div></body></html>`;
-  return {subject, text, html};
+  return { subject, text, html };
 }
 Deno.serve(async (req) => {
   if (req.method !== "POST") return reply("method", 405);
@@ -124,12 +126,16 @@ Deno.serve(async (req) => {
     // Fail closed on uncertain queue outcomes. Buyer can always copy the same code.
     if (friend) {
       const reservation = await db.from("email_send_log").insert({
-        id: digest.slice(0,32), message_id: id, template_name: label, recipient_email: to, status: "pending",
-        metadata: {request: "buyer_confirmed_friend_requested_v1"}
+        id: digest.slice(0, 32),
+        message_id: id,
+        template_name: label,
+        recipient_email: to,
+        status: "pending",
+        metadata: { request: "buyer_confirmed_friend_requested_v1" },
       });
-      if (reservation.error) return reservation.error.code === "23505" ? reply("recent") : reply("unavailable",503);
+      if (reservation.error) return reservation.error.code === "23505" ? reply("recent") : reply("unavailable", 503);
     }
-    const content = friend ? friendEmail(code, expiry) : {subject,html,text};
+    const content = friend ? friendEmail(code, expiry) : { subject, html, text };
     const { error } = await db.rpc("enqueue_email", {
       queue_name: "transactional_emails",
       payload: {
@@ -146,9 +152,10 @@ Deno.serve(async (req) => {
       },
     });
     if (error) return reply("unavailable", 503);
-    if (!friend) await db
-      .from("email_send_log")
-      .insert({ message_id: id, template_name: label, recipient_email: to, status: "pending" });
+    if (!friend)
+      await db
+        .from("email_send_log")
+        .insert({ message_id: id, template_name: label, recipient_email: to, status: "pending" });
     return reply("queued");
   } catch {
     return reply("unavailable", 503);
